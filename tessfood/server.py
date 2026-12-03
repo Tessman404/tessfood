@@ -51,6 +51,7 @@ DEFAULT_SETTINGS = {
     "drive_store": "Intermarché",
     "announce_entity": "",         # ex. media_player.echo_cuisine (annonce vocale après un scan, optionnel)
     "auto_list": False,            # True = un produit sous son minimum part tout seul sur la liste (sinon : suggestion)
+    "mail_entity": "input_text.tessfood_mail",  # rempli par Home Assistant quand un mail Intermarché arrive (« entry|uid »)
 }
 
 
@@ -83,7 +84,8 @@ UNDO_LABEL = {"/api/recipes/cooked": "recette cuisinée", "/api/suggest/dismiss"
               "/api/stock/edit": "modification", "/api/product/save": "fiche produit", "/api/product/delete": "suppression du produit",
               "/api/product/merge": "fusion de produits", "/api/scan/relink": "rattachement du code", "/api/check": "vérification", "/api/shopping/update": "liste de courses",
               "/api/shopping/add": "liste de courses", "/api/order/receive": "rangement des courses", "/api/recipes/cook": "recette cuisinée",
-              "/api/recipes/delete": "suppression de recette", "/api/scan": "scan", "/api/order/create": "commande"}
+              "/api/recipes/delete": "suppression de recette", "/api/scan": "scan", "/api/order/create": "commande",
+              "/api/inventory": "inventaire", "/api/mail/test": "mail du drive"}
 
 
 def snapshot(path):
@@ -119,6 +121,7 @@ def load_db():
     d.setdefault("shopping", [])
     d.setdefault("orders", [])
     d.setdefault("unknown", [])
+    d.setdefault("mails", [])        # derniers mails du drive reçus (pour vérifier ce qui a été compris)
     d.setdefault("checks", {})       # product_id -> date de la dernière confirmation « encore là »
     d.setdefault("state", {})
     for x in d["stock"]:  # quantités en unités entières pour les paquets (ex. 9,1/12 -> 9/12)
@@ -922,6 +925,166 @@ def order_receive(d, oid, received):
     o["received"] = iso(today())
 
 
+# ---------------------------------------------------------------- mails du drive (lus par Home Assistant)
+MISSING_KW = ("manquant", "indisponible", "non disponible", "pas disponible", "rupture", "non livre", "pas pu etre",
+              "n'a pas pu", "non fourni", "absent")
+SECTION_END_KW = ("remplac", "total", "montant", "recapitulatif", "cordialement", "a bientot", "retrait", "creneau",
+                  "votre commande est", "mode de paiement", "fidelite", "cagnotte")
+STOP_WORDS = {"de", "du", "des", "la", "le", "les", "et", "au", "aux", "en", "a", "x", "g", "kg", "ml", "cl", "l", "pack",
+              "bio", "intermarche", "marque", "repere"}
+
+
+def mail_kind(subject, text):
+    s = norm(subject)
+    if "factur" in s:
+        return "invoice"
+    if any(k in s for k in ("prete", "disponible", "a retirer", "vous attend", "preparee")):
+        return "ready"
+    if any(k in s for k in ("annul",)):
+        return "cancel"
+    if any(k in s for k in ("confirm", "validee", "enregistree", "merci pour votre commande", "recapitulatif")):
+        return "confirm"
+    t = norm(text[:3000])
+    if "commande est prete" in t or "commande est disponible" in t:
+        return "ready"
+    return "other"
+
+
+def _keywords(name):
+    return [w for w in re.split(r"[^a-z0-9]+", norm(name)) if len(w) > 2 and w not in STOP_WORDS and not w.isdigit()][:3]
+
+
+def missing_section(text):
+    """Texte des passages qui listent les produits manquants (vide s'il n'y en a pas)."""
+    lines = [norm(l) for l in text.splitlines()]
+    out, i = [], 0
+    while i < len(lines):
+        l = lines[i]
+        if any(k in l for k in MISSING_KW) and not re.search(r"\b(aucun|0) (produit|article)s? (manquant|indisponible)", l):
+            out.append(l)
+            j = i + 1
+            while j < len(lines) and j < i + 40 and not any(k in lines[j] for k in SECTION_END_KW):
+                out.append(lines[j])
+                j += 1
+            i = j
+        else:
+            i += 1
+    return "\n".join(out)
+
+
+def detect_missing(d, order, text):
+    sec = missing_section(text)
+    if not sec:
+        return []
+    miss = []
+    for it in order["items"]:
+        names = [it["name"]]
+        p = d["products"].get(it.get("product_id") or "")
+        if p:
+            names += [p["name"], p.get("drive_name", "")]
+        for n in names:
+            kw = _keywords(n)
+            if kw and all(k in sec or k.rstrip("s") in sec for k in kw[:2]):
+                miss.append(it["item_id"])
+                break
+    return miss
+
+
+def handle_drive_mail(d, subject, text, sender=""):
+    """Un mail Intermarché vient d'arriver : on met à jour la commande et on prévient."""
+    kind = mail_kind(subject, text)
+    d["mails"].append({"ts": now().isoformat(timespec="seconds"), "subject": subject[:200], "sender": sender[:120],
+                       "kind": kind, "text": text[:20000]})
+    d["mails"] = d["mails"][-15:]
+    open_orders = [o for o in d["orders"] if o["status"] == "ordered"]
+    order = open_orders[-1] if open_orders else None
+    msg = None
+    if kind == "confirm":
+        if not order:
+            items, _ = shopping_view(d)
+            if items:
+                order = order_create(d)
+                order["auto"] = True
+                msg = ("Tessfood : commande drive enregistrée",
+                       f"{len(order['items'])} article(s) de ta liste sont notés comme commandés. "
+                       "Tu recevras un message quand le drive sera prêt.")
+    elif kind == "ready":
+        if not order:
+            items, _ = shopping_view(d)
+            if items:
+                order = order_create(d)
+                order["auto"] = True
+        if order:
+            miss = detect_missing(d, order, text)
+            order["missing"], order["ready"] = miss, iso(today())
+            names = [it["name"] for it in order["items"] if it["item_id"] in miss]
+            txt = (f"{len(names)} manquant(s) : " + ", ".join(names[:6]) + ". Ils restent sur ta liste.") if names \
+                else "Rien ne semble manquer."
+            if missing_section(text) and not names:
+                txt = "Le mail signale des produits manquants que je n'ai pas reconnus : vérifie au rangement."
+            msg = ("🛒 Ton drive est prêt", txt + " Au retour, ouvre Tessfood → « Ranger les courses ».")
+        else:
+            msg = ("🛒 Ton drive est prêt", "Aucune commande en cours dans Tessfood : pense à ajouter les courses au stock.")
+    d["mails"][-1]["order"] = order["id"] if order else None
+    d["mails"][-1]["missing"] = order.get("missing", []) if order else []
+    return kind, msg
+
+
+def poll_drive_mail():
+    """Home Assistant écrit « entry_id|uid » dans un input_text quand un mail Intermarché arrive."""
+    with LOCK:
+        d = load_db()
+    ent = (d["settings"].get("mail_entity") or "").strip()
+    if not ent or not ha_ok():
+        return
+    try:
+        val = ha("GET", f"/api/states/{ent}", timeout=5)["state"]
+    except Exception:
+        return
+    if not val or "|" not in val or val == d["state"].get("last_mail"):
+        return
+    entry, uid = val.split("|", 1)
+    subject = text = sender = ""
+    try:
+        res = ha("POST", "/api/services/imap/fetch?return_response", {"entry": entry, "uid": uid}, timeout=30)
+        r = (res or {}).get("service_response", res) or {}
+        subject, text, sender = r.get("subject", ""), r.get("text", ""), r.get("sender", "")
+    except Exception as e:
+        log("mail drive :", e)
+        return
+    with LOCK:
+        d = load_db()
+        d["state"]["last_mail"] = val
+        kind, msg = handle_drive_mail(d, subject or "", text or "", sender or "")
+        save_db(d)
+    log("mail drive :", kind, subject)
+    if msg:
+        notify(*msg, tag="tessfood-drive")
+
+
+def set_inventory(d, items):
+    """items : [{product_id, qty}] = ce qu'il y a vraiment. On corrige le stock en conséquence."""
+    n = 0
+    for x in items:
+        p = d["products"].get(x.get("product_id") or "")
+        if not p:
+            continue
+        want = max(0.0, float(x.get("qty") or 0))
+        cur = stock_qty(d, p["id"])
+        diff = round(want - cur, 6)
+        if abs(diff) < 1e-6:
+            continue
+        if diff > 0:
+            add_stock(d, p, diff, zone=x.get("zone") or None, source="inventaire", kind="inventory")
+        else:
+            take_stock(d, p, -diff, kind="inventory", source="inventaire")
+            check_min(d, p)
+        d["checks"][p["id"]] = iso(today())
+        n += 1
+    d["state"]["last_inventory"] = now().isoformat(timespec="seconds")
+    return n
+
+
 # ---------------------------------------------------------------- recettes
 def _matches(stock_items, keywords):
     out = []
@@ -1212,7 +1375,12 @@ def scheduler():
                 fill_images()
             except Exception as e:
                 log("photos :", e)
-            # 6) capteurs Home Assistant
+            # 6) mails du drive Intermarché
+            try:
+                poll_drive_mail()
+            except Exception as e:
+                log("mail drive :", e)
+            # 7) capteurs Home Assistant
             if time.time() - last_sensors > 300:
                 last_sensors = time.time()
                 push_sensors()
@@ -1292,6 +1460,9 @@ def api(method, path, q, body):
             if path == "/api/history":
                 ms = d["moves"][-150:][::-1]
                 return [dict(m, name=d["products"].get(m["product_id"], {}).get("name", "?")) for m in ms]
+            if path == "/api/mails":
+                return [{k: m.get(k) for k in ("ts", "subject", "kind", "missing")} | {"excerpt": m.get("text", "")[:600]}
+                        for m in d["mails"][::-1]]
             if path == "/api/clientlog":
                 return d["state"].get("clientlog", [])
             if path == "/api/claude":
@@ -1502,6 +1673,16 @@ def api(method, path, q, body):
             save_db(d)
             sync_alexa_soon()
             return {"ok": True}
+        elif path == "/api/inventory":
+            n = set_inventory(d, body.get("items", []))
+            save_db(d)
+            sync_alexa_soon()
+            return {"ok": True, "changed": n}
+        elif path == "/api/mail/test":
+            # coller le texte d'un mail Intermarché pour voir ce que Tessfood en comprend
+            kind, msg = handle_drive_mail(d, body.get("subject", ""), body.get("text", ""), "test")
+            save_db(d)
+            return {"ok": True, "kind": kind, "message": " — ".join(msg) if msg else "Mail lu, rien à faire."}
         elif path == "/api/order/cancel":
             d["orders"] = [o for o in d["orders"] if o["id"] != body["id"]]
             for i in d["shopping"]:

@@ -194,6 +194,7 @@ section[id^="t-"]{padding-bottom:110px}
     <div class="bar">
       <input id="q" placeholder="Chercher dans le stock…" autocomplete="off">
       <button class="btn" onclick="openAdd()">+ Ajouter</button>
+      <button class="btn light" onclick="openInv()" title="Remettre le stock à jour rapidement">📋 Inventaire</button>
     </div>
     <div id="zchips" class="zchips"></div>
     <div id="zones"></div>
@@ -283,6 +284,16 @@ section[id^="t-"]{padding-bottom:110px}
         <button class="btn" onclick="saveSettings()">Enregistrer</button>
         <button class="btn light" onclick="testNotify()">Tester la notification</button>
       </div>
+    </div>
+    <h2>Mails du drive Intermarché</h2>
+    <div class="box">
+      <p class="hist">Quand un mail Intermarché arrive dans la boîte suivie par Home Assistant, Tessfood note la commande, repère les manquants et te prévient. Voici les derniers mails lus.</p>
+      <div id="mails" class="hist"></div>
+      <details style="margin-top:10px"><summary>Tester avec un mail (copier-coller)</summary>
+        <input id="mSubj" placeholder="Objet du mail" style="margin:8px 0">
+        <textarea id="mText" rows="6" style="width:100%;border:1.5px solid var(--line);border-radius:11px;padding:10px" placeholder="Colle ici le texte du mail"></textarea>
+        <button class="btn" style="margin-top:8px" onclick="testMail()">Voir ce que Tessfood comprend</button>
+      </details>
     </div>
     <h2>Derniers mouvements</h2>
     <div id="hist" class="hist box"></div>
@@ -420,6 +431,17 @@ section[id^="t-"]{padding-bottom:110px}
   <div class="row"><button class="btn" onclick="doReceive()">Tout ranger dans le stock</button><button class="btn light" onclick="dRecv.close()">Plus tard</button></div>
 </form></dialog>
 
+<!-- Inventaire rapide -->
+<dialog id="dInv"><form class="in" method="dialog" onsubmit="return false">
+  <h3>📋 Inventaire rapide</h3>
+  <p class="hist">Mets le nombre qu’il y a <b>vraiment</b>. « 0 » = il n’y en a plus. Ce que tu ne touches pas ne change pas.</p>
+  <div class="zchips" id="invZones"></div>
+  <div class="bar"><input id="invQ" placeholder="Chercher (ou ajouter un produit qui n’est pas dans la liste)…" autocomplete="off"></div>
+  <label class="hist" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="invAll" style="width:auto"> Afficher aussi les produits à 0</label>
+  <div id="invList" class="list" style="max-height:52vh;overflow:auto"></div>
+  <div class="row"><button class="btn" onclick="saveInv()">Valider l’inventaire <span id="invN"></span></button><button class="btn light" onclick="dInv.close()">Fermer</button></div>
+</form></dialog>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -480,7 +502,9 @@ async function load() {
   const a = [];
   if (OV.expiring.length) a.push(`<button class="r" onclick="go('check')">⏳ ${OV.expiring.length} à consommer vite</button>`);
   if (OV.doubtful.length) a.push(`<button class="a" onclick="go('check')">❓ ${OV.doubtful.length} à vérifier</button>`);
-  if (OV.orders.length) a.push(`<button onclick="go('courses')">🛒 Commande en cours</button>`);
+  const ready = OV.orders.find(o => o.ready);
+  if (ready) a.push(`<button class="r" onclick="openRecv('${ready.id}')">🛒 Drive prêt : ranger les courses</button>`);
+  else if (OV.orders.length) a.push(`<button onclick="go('courses')">🛒 Commande en cours</button>`);
   if (!OV.ha) a.push(`<button class="a">Hors Home Assistant (test)</button>`);
   $('#alerts').innerHTML = a.join('');
   const nc = OV.expiring.length + OV.doubtful.length + OV.unknown.length + OV.forgotten.length;
@@ -619,8 +643,10 @@ async function chooseDrive(b) {
 }
 function renderShop() {
   loadReport();
-  $('#orders').innerHTML = OV.orders.map(o => `<div class="box"><p><b>Commande du ${o.date.split('-').reverse().join('/')}</b> — ${o.items.length} article(s)</p>
-    <div class="row"><button class="btn" onclick="openRecv('${o.id}')">Courses récupérées</button><button class="btn light small" onclick="cancelOrder('${o.id}')">Annuler la commande</button></div></div>`).join('');
+  $('#orders').innerHTML = OV.orders.map(o => { const miss = o.items.filter(it => (o.missing || []).includes(it.item_id)).map(it => it.name);
+    return `<div class="box"><p><b>Commande du ${o.date.split('-').reverse().join('/')}</b> — ${o.items.length} article(s)${o.auto ? ' <span class="tag">notée grâce au mail</span>' : ''}${o.ready ? ' <span class="tag a">prête</span>' : ''}</p>
+    ${miss.length ? `<p class="hist">Manquant(s) d’après le mail : ${esc(miss.join(', '))}</p>` : ''}
+    <div class="row"><button class="btn" onclick="openRecv('${o.id}')">${o.ready ? 'Ranger les courses' : 'Courses récupérées'}</button><button class="btn light small" onclick="cancelOrder('${o.id}')">Annuler la commande</button></div></div>`; }).join('');
   $('#shop').innerHTML = OV.shopping.map(i => `<div class="item">
       <button class="check" title="Acheté" onclick="doneItem('${i.id}')"></button>${thumb(i)}
       <div class="mid"><div class="name">${esc(i.name)}</div><div class="sub">${SRC[i.source] || ''}${i.ordered ? '<span class="tag a">commandé</span>' : ''}${i.zeroed ? `<span class="tag">stock mis à 0</span>` : ''}
@@ -665,9 +691,39 @@ async function copyClaude() {
 }
 function openRecv(id) {
   ORDER = OV.orders.find(o => o.id === id);
-  $('#rItems').innerHTML = ORDER.items.map(it => `<div class="item"><button class="check on" data-id="${it.item_id}" onclick="this.classList.toggle('on');this.textContent=this.classList.contains('on')?'✓':''">✓</button>
-    <div class="mid"><div class="name">${esc(it.name)}</div></div><input type="number" min="0" step="1" value="${it.qty}" style="width:70px" data-q="${it.item_id}"></div>`).join('');
+  const miss = ORDER.missing || [];
+  $('#rItems').innerHTML = ORDER.items.map(it => { const ok = !miss.includes(it.item_id);
+    return `<div class="item"><button class="check${ok ? ' on' : ''}" data-id="${it.item_id}" onclick="this.classList.toggle('on');this.textContent=this.classList.contains('on')?'✓':''">${ok ? '✓' : ''}</button>
+    <div class="mid"><div class="name">${esc(it.name)}</div>${ok ? '' : '<div class="sub"><span class="tag a">manquant d’après le mail</span></div>'}</div><input type="number" min="0" step="1" value="${it.qty}" style="width:70px" data-q="${it.item_id}"></div>`; }).join('');
   dRecv.showModal();
+}
+// ------------------------------------------------ inventaire rapide
+let INV = {}, INVZ = 'frigo';
+async function openInv() {
+  INV = {}; $('#invQ').value = ''; $('#invAll').checked = false;
+  PRODUCTS = await api('products');
+  $('#invZones').innerHTML = Object.entries(ZL).map(([z, l]) => `<button data-z="${z}" class="${z === INVZ ? 'on' : ''}">${esc(l)}</button>`).join('');
+  $('#invZones').querySelectorAll('button').forEach(b => b.onclick = () => { INVZ = b.dataset.z; $('#invZones').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); renderInv(); });
+  renderInv(); dInv.showModal();
+}
+function renderInv() {
+  const t = nrm($('#invQ').value), all = $('#invAll').checked;
+  const ps = PRODUCTS.filter(p => t ? nrm(p.name + ' ' + (p.brand || '')).includes(t) : (p.zone === INVZ && (all || p.stock > 0)));
+  $('#invList').innerHTML = ps.map(p => { const v = INV[p.id] ?? p.stock;
+    return `<div class="item compact">${thumb(p)}<div class="mid"><div class="name">${esc(p.name)}</div><div class="sub">${t ? `<span class="tag">${esc(ZL[p.zone] || p.zone)}</span> ` : ''}appli : ${nb(p.stock)}${p.units > 1 ? ` (paquets de ${p.units})` : ''}</div></div>
+      <button class="ib" onclick="invSet('${p.id}',${Math.max(0, v - 1)})">−</button>
+      <input type="number" min="0" step="any" value="${v}" style="width:64px;text-align:center${p.id in INV ? ';border-color:var(--green)' : ''}" onchange="invSet('${p.id}',+this.value)">
+      <button class="ib" onclick="invSet('${p.id}',${v + 1})">+</button>
+      <button class="btn small light" onclick="invSet('${p.id}',0)">0</button></div>`; }).join('') || '<div class="empty">Rien ici. Coche « produits à 0 » ou cherche un produit.</div>';
+  const n = Object.keys(INV).length; $('#invN').textContent = n ? `(${n})` : '';
+}
+function invSet(id, v) { const p = PRODUCTS.find(x => x.id === id); if (Math.abs(v - p.stock) < 1e-6) delete INV[id]; else INV[id] = v; renderInv(); }
+$('#invQ').oninput = renderInv; $('#invAll').onchange = renderInv;
+async function saveInv() {
+  const items = Object.entries(INV).map(([product_id, qty]) => ({product_id, qty}));
+  if (!items.length) { dInv.close(); return; }
+  dInv.close();
+  act(() => api('inventory', {items}), `Inventaire enregistré (${items.length} produit(s))`);
 }
 function doReceive() {
   const items = ORDER.items.map(it => ({item_id: it.item_id, ok: $(`[data-id="${it.item_id}"]`).classList.contains('on'), qty: +$(`[data-q="${it.item_id}"]`).value}));
@@ -728,9 +784,19 @@ async function loadSettings() {
   for (const el of $('#setForm').querySelectorAll('[name]')) el.value = String(s[el.name] ?? '');
   $('#scanTok').textContent = s.scan_token || '(à définir dans la configuration de l’extension)';
   $('#scanUrl').textContent = `http://<adresse de Home Assistant>:8098/scan`;
+  loadMails();
   const h = await api('history');
-  const K = {consume: 'sorti', add: 'ajouté', purchase: 'acheté', waste: 'jeté', open: 'ouvert'};
+  const K = {consume: 'sorti', add: 'ajouté', purchase: 'acheté', waste: 'jeté', open: 'ouvert', inventory: 'inventaire'};
   $('#hist').innerHTML = h.map(m => `<div>${m.ts.slice(5, 16).replace('T', ' ')} · <b>${esc(m.name)}</b> ${K[m.kind] || m.kind}${m.delta ? ' (' + (m.delta > 0 ? '+' : '') + nb(m.delta) + ')' : ''} · ${m.source}</div>`).join('') || 'Rien pour l’instant.';
+}
+const MK = {ready: 'drive prêt', confirm: 'commande confirmée', invoice: 'facture', cancel: 'annulation', other: 'autre'};
+async function loadMails() {
+  const ms = await api('mails').catch(() => []);
+  $('#mails').innerHTML = ms.map(m => `<div>${m.ts.slice(5, 16).replace('T', ' ')} · <b>${esc(m.subject || '(sans objet)')}</b> · ${MK[m.kind] || m.kind}${m.missing && m.missing.length ? ` · ${m.missing.length} manquant(s)` : ''}</div>`).join('') || 'Aucun mail reçu pour l’instant.';
+}
+async function testMail() {
+  try { const r = await api('mail/test', {subject: $('#mSubj').value, text: $('#mText').value}); toast(r.message, true); await load(); loadMails(); }
+  catch (e) { toast('⚠️ ' + e.message); }
 }
 function saveSettings() {
   const b = {}; for (const el of $('#setForm').querySelectorAll('[name]')) b[el.name] = el.type === 'number' || el.tagName === 'SELECT' ? +el.value : el.value.trim();

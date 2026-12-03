@@ -16,6 +16,8 @@ Extension Home Assistant pour savoir **ce qu'il y a dans le frigo, le congélate
 - **Minimum** sur une fiche produit : en dessous, le produit part sur la liste de courses (et sur Alexa).
 - **Liste Alexa** : « Alexa, ajoute du café » arrive dans Tessfood, et inversement.
 - **Drive** : « Copier la demande pour Claude » → Claude remplit le panier Intermarché (tu valides et tu paies toi-même) → « Commande passée » → au retour « Courses récupérées » : tout entre dans le stock, ce qui manquait reste sur la liste.
+- **Mails du drive (automatique)** : Home Assistant lit une boîte mail dédiée où arrivent les mails Intermarché. Au mail de confirmation, la commande est notée toute seule ; au mail « commande prête », Tessfood repère les produits manquants et te prévient. Au retour : « Ranger les courses », les manquants sont déjà décochés et restent sur la liste. (Réglages → Mails du drive pour voir ce qui a été compris, ou tester avec un copier-coller.)
+- **Inventaire rapide** (bouton 📋 dans Stock) : zone par zone, tu mets ce qu'il y a vraiment, le stock se corrige d'un coup.
 - **Anti-oubli** : chaque semaine, Tessfood te demande de confirmer les produits « sûrement finis » d'après tes habitudes ; alerte chaque matin pour ce qui périme ; alerte si la porte du frigo reste ouverte.
 
 ## Scanner
