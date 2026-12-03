@@ -950,6 +950,30 @@ def mail_kind(subject, text):
     return "other"
 
 
+MONTHS = {"janvier": 1, "fevrier": 2, "mars": 3, "avril": 4, "mai": 5, "juin": 6, "juillet": 7, "aout": 8,
+          "septembre": 9, "octobre": 10, "novembre": 11, "decembre": 12}
+
+
+def pickup_time(text):
+    """Date et heure de retrait du drive écrites dans le mail (ex. « Vendredi 27 novembre 2026 à 16h00 »)."""
+    t = norm(text)
+    for k in ("prete le", "retrait prevu le", "retrait le", "creneau"):
+        if k in t:
+            t = t[t.index(k):]
+            break
+    m = re.search(r"(\d{1,2})\s+(" + "|".join(MONTHS) + r")\s+(\d{4})", t)
+    if not m:
+        return None
+    rest = t[m.end():m.end() + 200]
+    h = re.search(r"(\d{1,2})\s*h\s*(\d{2})?|(\d{1,2}):(\d{2})", rest)
+    try:
+        hh = int(h.group(1) or h.group(3)) if h else 18
+        mm = int(h.group(2) or h.group(4) or 0) if h else 0
+        return dt.datetime(int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)), hh, mm)
+    except (ValueError, TypeError):
+        return None
+
+
 def _keywords(name):
     return [w for w in re.split(r"[^a-z0-9]+", norm(name)) if len(w) > 2 and w not in STOP_WORDS and not w.isdigit()][:3]
 
@@ -1005,9 +1029,17 @@ def handle_drive_mail(d, subject, text, sender=""):
             if items:
                 order = order_create(d)
                 order["auto"] = True
-                msg = ("Tessfood : commande drive enregistrée",
-                       f"{len(order['items'])} article(s) de ta liste sont notés comme commandés. "
-                       "Tu recevras un message quand le drive sera prêt.")
+        if order:
+            pk = pickup_time(text)
+            if pk:
+                order["pickup"] = pk.isoformat(timespec="minutes")
+            store = "Leclerc" if "leclerc" in norm(sender + " " + text[:4000]) else "Intermarché" \
+                if "intermarch" in norm(sender + " " + text[:4000]) else d["settings"]["drive_store"]
+            order["store"] = store
+            msg = ("Tessfood : commande drive enregistrée",
+                   f"{store} : {len(order['items'])} article(s) de ta liste notés comme commandés"
+                   + (f", retrait le {pk.strftime('%d/%m à %H:%M')}" if pk else "")
+                   + ". Je te demanderai de ranger les courses après le retrait.")
     elif kind == "ready":
         if not order:
             items, _ = shopping_view(d)
@@ -1375,7 +1407,20 @@ def scheduler():
                 fill_images()
             except Exception as e:
                 log("photos :", e)
-            # 6) mails du drive Intermarché
+            # 6 bis) heure de retrait du drive passée : on propose de ranger les courses
+            for o in d["orders"]:
+                if o["status"] == "ordered" and o.get("pickup") and not o.get("ready") \
+                        and n >= dt.datetime.fromisoformat(o["pickup"]) + dt.timedelta(minutes=45):
+                    with LOCK:
+                        d2 = load_db()
+                        for o2 in d2["orders"]:
+                            if o2["id"] == o["id"]:
+                                o2["ready"] = iso(today())
+                        save_db(d2)
+                    notify("🛒 Courses du drive récupérées ?",
+                           f"Ouvre Tessfood → « Ranger les courses » pour mettre les {len(o['items'])} article(s) en stock "
+                           "(décoche ce qui manquait).", tag="tessfood-drive")
+            # 6) mails du drive
             try:
                 poll_drive_mail()
             except Exception as e:
