@@ -222,6 +222,7 @@ section[id^="t-"]{padding-bottom:110px}
     </div>
     <div id="report"></div>
     <div id="orders"></div>
+    <div id="parcels"></div>
     <div class="cgrid">
       <div class="col">
         <h2>Ma liste <small id="nlist"></small></h2>
@@ -643,6 +644,7 @@ async function chooseDrive(b) {
 }
 function renderShop() {
   loadReport();
+  loadParcels();
   $('#orders').innerHTML = OV.orders.map(o => { const miss = o.items.filter(it => (o.missing || []).includes(it.item_id)).map(it => it.name);
     return `<div class="box"><p><b>Commande du ${o.date.split('-').reverse().join('/')}</b> — ${o.items.length} article(s)${o.auto ? ' <span class="tag">notée grâce au mail</span>' : ''}${o.ready ? ' <span class="tag a">prête</span>' : ''}</p>
     ${miss.length ? `<p class="hist">Manquant(s) d’après le mail : ${esc(miss.join(', '))}</p>` : ''}
@@ -660,6 +662,13 @@ function renderShop() {
       <button class="btn small light" title="Produit de base : toujours le racheter" onclick="act(()=>api('product/save',{id:'${s.product_id}',essential:true}),'Produit de base : ajouté à la liste')">★ Toujours</button>
       <button class="btn small light" title="Ne pas racheter pour l'instant" onclick="act(()=>api('suggest/dismiss',{product_id:'${s.product_id}'}),'Ignoré')">Ignorer</button></div>`).join('')
     || '<div class="empty">Aucune suggestion pour le moment.</div>';
+}
+async function loadParcels() {
+  const ps = await api('parcels').catch(() => []);
+  $('#parcels').innerHTML = ps.length ? `<div class="box"><p><b>📦 Colis</b></p><div class="list">${ps.map(x => `<div class="item compact">
+    ${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy">` : '<div class="ph">📦</div>'}
+    <div class="mid"><div class="name">${esc(x.desc)}</div><div class="sub"><span class="tag${x.status === 'Livré' ? '' : ' a'}">${esc(x.status)}</span> ${esc(x.shop)} · ${esc(x.info || x.tracking)}</div></div>
+    <button class="ib" title="Retirer" onclick="act(()=>api('parcels/remove',{tracking:'${esc(x.tracking)}'}),'Colis retiré')">✕</button></div>`).join('')}</div></div>` : '';
 }
 async function addItem() {
   const n = $('#newItem').value.trim(); if (!n) return; $('#newItem').value = '';
