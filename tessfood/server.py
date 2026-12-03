@@ -51,9 +51,7 @@ DEFAULT_SETTINGS = {
     "drive_store": "Intermarché",
     "announce_entity": "",         # ex. media_player.echo_cuisine (annonce vocale après un scan, optionnel)
     "auto_list": False,            # True = un produit sous son minimum part tout seul sur la liste (sinon : suggestion)
-    "mail_entity": "input_text.tessfood_mail",
-    "parcel_entity": "input_text.tessfood_colis",   # rempli par HA quand un mail d'expédition arrive (« entry|uid|n°,n° »)
-    "track_entry": "",                              # config entry 17TRACK (statut des colis)  # rempli par Home Assistant quand un mail Intermarché arrive (« entry|uid »)
+    "mail_entity": "input_text.tessfood_mail",  # rempli par Home Assistant quand un mail Intermarché arrive (« entry|uid »)
 }
 
 
@@ -123,8 +121,7 @@ def load_db():
     d.setdefault("shopping", [])
     d.setdefault("orders", [])
     d.setdefault("unknown", [])
-    d.setdefault("mails", [])
-    d.setdefault("parcels", [])       # colis : n° de suivi, description et photo tirées du mail, statut 17TRACK        # derniers mails du drive reçus (pour vérifier ce qui a été compris)
+    d.setdefault("mails", [])        # derniers mails du drive reçus (pour vérifier ce qui a été compris)
     d.setdefault("checks", {})       # product_id -> date de la dernière confirmation « encore là »
     d.setdefault("state", {})
     for x in d["stock"]:  # quantités en unités entières pour les paquets (ex. 9,1/12 -> 9/12)
@@ -1097,151 +1094,6 @@ def poll_drive_mail():
         notify(*msg, tag="tessfood-drive")
 
 
-# ---------------------------------------------------------------- colis (description + photo tirées du mail)
-import quopri, base64, html as htmlmod
-
-IMG_SKIP = ("logo", "icon", "pixel", "spacer", "tracking", "facebook", "instagram", "twitter", "youtube", "tiktok",
-            "pinterest", "linkedin", "badge", "appstore", "app-store", "google-play", "googleplay", "banner", "header",
-            "footer", "social", "arrow", "picto", "/open", "beacon", "1x1", "blank", "gstatic", "star")
-PRODUCT_HOSTS = ("media-amazon.com/images/i/", "images-amazon", "vinted.net", "cdiscount", "alicdn", "temu", "kwcdn",
-                 "leroymerlin", "fnac-static", "boulanger", "decathlon", "shein", "ltwebstatic", "zalando", "ztat",
-                 "leboncoin", "gemo", "bambulab")
-STATUS_FR = {"Delivered": "Livré", "In Transit": "En route", "InTransit": "En route", "Ready to be Picked Up": "À retirer",
-             "Not Found": "En attente d'infos", "Expired": "Expiré", "Undelivered": "Non livré", "Alert": "Problème",
-             "PickUp": "À retirer", "OutForDelivery": "En livraison"}
-
-
-def _decode_part(r):
-    data = r.get("part_data") or ""
-    enc = (r.get("content_transfer_encoding") or "").lower()
-    try:
-        raw = quopri.decodestring(data.encode("latin-1", "ignore")) if "quoted" in enc else \
-            base64.b64decode(data) if "base64" in enc else data.encode("utf-8", "ignore")
-    except Exception:
-        raw = data.encode("utf-8", "ignore")
-    for cs in ("utf-8", "latin-1"):
-        try:
-            return raw.decode(cs)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "ignore")
-
-
-def parcel_from_html(html_txt):
-    """Première vraie photo de produit du mail + son texte alternatif."""
-    best = None
-    for m in re.finditer(r"<img\b[^>]*>", html_txt, re.I):
-        tag = m.group(0)
-        src = re.search(r'src\s*=\s*["\']([^"\']+)', tag, re.I)
-        if not src:
-            continue
-        url = htmlmod.unescape(src.group(1))
-        low = url.lower()
-        if not low.startswith("http") or any(k in low for k in IMG_SKIP):
-            continue
-        w = re.search(r'width\s*=\s*["\']?(\d+)', tag, re.I)
-        h = re.search(r'height\s*=\s*["\']?(\d+)', tag, re.I)
-        if (w and int(w.group(1)) < 60) or (h and int(h.group(1)) < 60):
-            continue
-        alt = re.search(r'alt\s*=\s*["\']([^"\']*)', tag, re.I)
-        alt = htmlmod.unescape(alt.group(1)).strip() if alt else ""
-        score = (3 if any(k in low for k in PRODUCT_HOSTS) else 0) + (1 if len(alt) > 8 else 0)
-        if best is None or score > best[0]:
-            best = (score, url, alt)
-            if score >= 4:
-                break
-    return (best[1], best[2]) if best else ("", "")
-
-
-def parcel_desc(subject, text, alt):
-    """Nom de l'article : texte de la photo, sinon ce que dit l'objet ou le mail."""
-    if alt and len(alt) > 8 and not re.search(r"logo|amazon|vinted|colissimo", alt, re.I):
-        return alt[:90]
-    t = text or ""
-    for pat in (r"«\s*([^»]{6,90})\s*»", r"\bpour (?:l'article )?([^\n.]{6,90})", r"Article\s*:\s*([^\n]{4,90})"):
-        m = re.search(pat, subject + "\n" + t)
-        if m:
-            return m.group(1).strip()
-    sub = re.sub(r"^(\s*(fwd?|tr|re|fw)\s*:\s*)+", "", subject, flags=re.I).strip()
-    return sub[:90] or "Colis"
-
-
-def poll_parcel_mail():
-    with LOCK:
-        d = load_db()
-    ent = (d["settings"].get("parcel_entity") or "").strip()
-    if not ent or not ha_ok():
-        return
-    try:
-        val = ha("GET", f"/api/states/{ent}", timeout=5)["state"]
-    except Exception:
-        return
-    if not val or val.count("|") < 2 or val == d["state"].get("last_parcel"):
-        return
-    entry, uid, nums = val.split("|", 2)
-    nums = [n.strip() for n in nums.split(",") if n.strip()]
-    subject = text = sender = img = alt = ""
-    try:
-        r = ha("POST", "/api/services/imap/fetch?return_response", {"entry": entry, "uid": uid}, timeout=30)
-        r = (r or {}).get("service_response", r) or {}
-        subject, text, sender = r.get("subject", ""), r.get("text", ""), r.get("sender", "")
-        for key, part in (r.get("parts") or {}).items():
-            if (part.get("content_type") or "").lower() == "text/html":
-                pr = ha("POST", "/api/services/imap/fetch_part?return_response",
-                        {"entry": entry, "uid": uid, "part": key}, timeout=30)
-                img, alt = parcel_from_html(_decode_part((pr or {}).get("service_response", pr) or {}))
-                break
-    except Exception as e:
-        log("colis :", e)
-    shop = re.sub(r"\s*<.*>", "", sender).replace('"', "").strip() or sender
-    desc = parcel_desc(subject, text, alt)
-    with LOCK:
-        d = load_db()
-        d["state"]["last_parcel"] = val
-        for n in nums:
-            old = next((x for x in d["parcels"] if x["tracking"] == n), None)
-            if old:
-                if img and not old.get("image"):
-                    old["image"] = img
-                continue
-            d["parcels"].append({"tracking": n, "desc": desc, "image": img, "shop": shop[:40], "subject": subject[:120],
-                                 "added": now().isoformat(timespec="minutes"), "status": "En attente d'infos", "info": ""})
-        save_db(d)
-    log("colis :", nums, desc, img[:60])
-
-
-def refresh_parcels():
-    """Statut de chaque colis depuis 17TRACK ; les colis livrés depuis 3 jours sont retirés."""
-    with LOCK:
-        d = load_db()
-    entry = (d["settings"].get("track_entry") or "").strip()
-    if not d["parcels"] or not entry or not ha_ok():
-        return
-    try:
-        r = ha("POST", "/api/services/seventeentrack/get_packages?return_response", {"config_entry_id": entry}, timeout=30)
-        pk = {p["tracking_number"]: p for p in ((r or {}).get("service_response", r) or {}).get("packages", [])}
-    except Exception as e:
-        log("17TRACK :", e)
-        return
-    with LOCK:
-        d = load_db()
-        keep = []
-        for x in d["parcels"]:
-            p = pk.get(x["tracking"])
-            if p:
-                x["status"] = STATUS_FR.get(p.get("status"), p.get("status") or x["status"])
-                x["info"] = p.get("info_text") or ""
-                if x["status"] == "Livré" and not x.get("delivered"):
-                    x["delivered"] = now().isoformat(timespec="minutes")
-            if x.get("delivered") and now() - dt.datetime.fromisoformat(x["delivered"]) > dt.timedelta(days=3):
-                continue
-            if now() - dt.datetime.fromisoformat(x["added"]) > dt.timedelta(days=60):
-                continue
-            keep.append(x)
-        d["parcels"] = keep
-        save_db(d)
-
-
 def set_inventory(d, items):
     """items : [{product_id, qty}] = ce qu'il y a vraiment. On corrige le stock en conséquence."""
     n = 0
@@ -1466,10 +1318,6 @@ def push_sensors():
                                                           "articles": [f"{i['qty']} × {i['name']}" for i in ov["shopping"]]}),
         ("sensor.tessfood_a_consommer", len(ov["expiring"]), {"friendly_name": "Tessfood à consommer vite", "icon": "mdi:timer-sand",
                                                               "produits": [f"{x['name']} ({x['days']} j)" for x in ov["expiring"]]}),
-        ("sensor.tessfood_colis", len([x for x in d["parcels"] if x.get("status") != "Livré"]),
-         {"friendly_name": "Colis en cours", "icon": "mdi:package-variant-closed", "unit_of_measurement": "colis",
-          "colis": [{k: x.get(k, "") for k in ("desc", "image", "shop", "status", "info", "tracking", "added")}
-                    for x in sorted(d["parcels"], key=lambda x: x["added"], reverse=True)]}),
         ("sensor.tessfood_a_verifier", len(ov["doubtful"]), {"friendly_name": "Tessfood à vérifier", "icon": "mdi:help-circle",
                                                              "produits": [x["name"] for x in ov["doubtful"]]}),
     ]:
@@ -1500,9 +1348,6 @@ def fill_images(limit=8):
                     p["name"] = info["name"]
                 save_db(d)
         time.sleep(1)
-
-
-_parcel_ts = [0]
 
 
 def scheduler():
@@ -1580,14 +1425,6 @@ def scheduler():
                 poll_drive_mail()
             except Exception as e:
                 log("mail drive :", e)
-            # 6 ter) colis : nouveaux mails d'expédition, puis statut 17TRACK toutes les 10 min
-            try:
-                poll_parcel_mail()
-                if time.time() - _parcel_ts[0] > 600:
-                    _parcel_ts[0] = time.time()
-                    refresh_parcels()
-            except Exception as e:
-                log("colis :", e)
             # 7) capteurs Home Assistant
             if time.time() - last_sensors > 300:
                 last_sensors = time.time()
@@ -1671,8 +1508,6 @@ def api(method, path, q, body):
             if path == "/api/mails":
                 return [{k: m.get(k) for k in ("ts", "subject", "kind", "missing")} | {"excerpt": m.get("text", "")[:600]}
                         for m in d["mails"][::-1]]
-            if path == "/api/parcels":
-                return sorted(d["parcels"], key=lambda x: x["added"], reverse=True)
             if path == "/api/clientlog":
                 return d["state"].get("clientlog", [])
             if path == "/api/claude":
@@ -1888,10 +1723,6 @@ def api(method, path, q, body):
             save_db(d)
             sync_alexa_soon()
             return {"ok": True, "changed": n}
-        elif path == "/api/parcels/remove":
-            d["parcels"] = [x for x in d["parcels"] if x["tracking"] != body.get("tracking")]
-            save_db(d)
-            return {"ok": True}
         elif path == "/api/mail/test":
             # coller le texte d'un mail Intermarché pour voir ce que Tessfood en comprend
             kind, msg = handle_drive_mail(d, body.get("subject", ""), body.get("text", ""), "test")
