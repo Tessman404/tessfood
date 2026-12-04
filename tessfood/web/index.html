@@ -654,11 +654,14 @@ function renderShop() {
       <button class="ib" onclick="qtyItem('${i.id}',${i.qty - 1})">−</button><div class="qty">${nb(i.qty)}</div><button class="ib" onclick="qtyItem('${i.id}',${i.qty + 1})">+</button></div>`).join('')
     || '<div class="empty">La liste est vide 🎉</div>';
   $('#nsugg').textContent = OV.suggestions.length || ''; $('#nlist').textContent = OV.shopping.length || '';
-  $('#sugg').innerHTML = OV.suggestions.map(s => `<div class="item compact">${thumb(s)}
+  const SG = {stock: '🧺 Finis ou presque', habit: '🔁 Selon tes habitudes', promo: '🏷️ En promo cette semaine', recipe: '🍳 Pour tes recettes', season: '🍊 De saison'};
+  $('#sugg').innerHTML = Object.keys(SG).map(k => { const L = OV.suggestions.filter(s => (s.kind || 'stock') === k); if (!L.length) return '';
+    return `<h3 style="margin:14px 0 6px;font-size:1rem">${SG[k]}</h3>` + L.map(s => { const key = esc(s.key || s.product_id), nm = esc(s.name).replace(/'/g, '&#39;');
+      return `<div class="item compact">${thumb(s)}
       <div class="mid"><div class="name">${esc(s.name)}</div><div class="sub">${esc(s.reason)}</div></div>
-      <button class="btn small" onclick="suggest('${s.product_id}')">+ Liste</button>
-      <button class="btn small light" title="Produit de base : toujours le racheter" onclick="act(()=>api('product/save',{id:'${s.product_id}',essential:true}),'Produit de base : ajouté à la liste')">★ Toujours</button>
-      <button class="btn small light" title="Ne pas racheter pour l'instant" onclick="act(()=>api('suggest/dismiss',{product_id:'${s.product_id}'}),'Ignoré')">Ignorer</button></div>`).join('')
+      <button class="btn small" onclick="${s.product_id ? `suggest('${s.product_id}')` : `suggestName(this.dataset.n)`}" data-n="${nm}">+ Liste</button>
+      ${s.product_id && k !== 'season' ? `<button class="btn small light" title="Produit de base : toujours le racheter" onclick="act(()=>api('product/save',{id:'${s.product_id}',essential:true}),'Produit de base : ajouté à la liste')">★ Toujours</button>` : ''}
+      <button class="btn small light" title="Pas pour l'instant" onclick="act(()=>api('suggest/dismiss',{key:'${key}',product_id:'${s.product_id || ''}'}),'Ignoré')">Ignorer</button></div>`; }).join(''); }).join('')
     || '<div class="empty">Aucune suggestion pour le moment.</div>';
 }
 async function addItem() {
@@ -669,6 +672,7 @@ async function addItem() {
 }
 $('#newItem').onkeydown = e => { if (e.key === 'Enter') addItem(); };
 const suggest = pid => act(() => api('shopping/add', {product_id: pid}), 'Ajouté à la liste');
+const suggestName = name => act(() => api('shopping/add', {name, keep_stock: true}), 'Ajouté à la liste');
 const doneItem = id => act(() => api('shopping/update', {id, done: true}), 'Coché');
 const qtyItem = (id, q) => q <= 0 ? doneItem(id) : act(() => api('shopping/update', {id, qty: q}));
 const syncAlexa = () => act(async () => toast((await api('alexa/sync', {})).message));

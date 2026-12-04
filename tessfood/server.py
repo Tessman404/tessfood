@@ -849,7 +849,105 @@ def shopping_view(d):
         p = d["products"].get(x["product_id"])
         if p:
             add(p, "sûrement fini", last_in.get(p["id"], ""))
+    for x in sugg:
+        x["kind"] = "stock"
+    listed_names = {norm(i["name"]) for i in items}
+
+    def add_named(kind, name, reason, when, p=None, extra=None):
+        """Suggestion qui n'est pas forcément un produit connu (saison, recette, promo)."""
+        key = p["id"] if p else "n:" + norm(name)
+        if kind == "promo" and key in seen:  # déjà suggéré : on ajoute juste la promo à la raison
+            for x in sugg:
+                if (x.get("key") or x["product_id"]) == key:
+                    x["reason"] += " · 🏷️ " + reason
+            return
+        if not name or norm(name) in listed_names or key in seen or (p and p["id"] in listed):
+            return
+        if (dismissed.get(key) or "") >= (when or ""):
+            return
+        seen.add(key)
+        sugg.append(dict({"product_id": p["id"] if p else None, "key": key, "name": p["name"] if p else name,
+                          "image": (p or {}).get("image", ""), "reason": reason, "kind": kind,
+                          "essential": bool((p or {}).get("essential"))}, **(extra or {})))
+
+    # 1. habitudes d'achat : ce que tu rachètes régulièrement et que tu n'as pas repris depuis un moment
+    buys = {}
+    for m in d["moves"]:
+        if m["kind"] == "purchase":
+            buys.setdefault(m["product_id"], set()).add(m["ts"][:10])
+    for o in d["orders"]:
+        for it in o.get("items", []):
+            if it.get("product_id"):
+                buys.setdefault(it["product_id"], set()).add(o["date"][:10])
+    habit = []
+    for pid, days in buys.items():
+        p = d["products"].get(pid)
+        if not p or len(days) < 2:
+            continue
+        ds = sorted(dt.date.fromisoformat(x) for x in days)
+        gaps = sorted((b - a).days for a, b in zip(ds, ds[1:]) if (b - a).days >= 3)
+        if not gaps:
+            continue
+        gap = gaps[len(gaps) // 2]
+        since = (today() - ds[-1]).days
+        if since >= 0.85 * gap and family_qty(d, p) < 1:
+            habit.append((since / gap, p, gap, since, ds[-1].isoformat()))
+    for _, p, gap, since, last in sorted(habit, key=lambda x: -x[0])[:8]:
+        add_named("habit", p["name"], f"acheté environ tous les {gap} j, dernier achat il y a {since} j", last, p)
+
+    # 2. ingrédients des recettes : il ne manque qu'un ou deux produits pour cuisiner
+    two_weeks = (now() - dt.timedelta(days=14)).isoformat(timespec="seconds")
+    n = 0
+    for r in recipes_view(d)["recipes"]:
+        if r.get("hidden") or not (1 <= r["missing"] <= 2) or r["have"] < 1:
+            continue
+        for ing in r["ingredients"]:
+            if ing.get("optional") or ing.get("have"):
+                continue
+            p = product_by_name(d, ing["name"])
+            p = p if p and norm(ing["name"]).split()[0][:4] in norm(p["name"]) else None
+            add_named("recipe", ing["name"], "pour : " + r["title"], two_weeks, p)
+            n += 1
+        if n >= 6:
+            break
+
+    # 3. promos de la semaine sur tes produits habituels (relevées par Claude sur le site Intermarché)
+    old_promo = (now() - dt.timedelta(days=8)).isoformat(timespec="seconds")
+    for pr in [x for x in d.get("promos", []) if x.get("ts", "") >= old_promo][:10]:
+        p = product_by_name(d, pr["name"])
+        add_named("promo", pr["name"], pr["promo"], pr.get("ts", ""), p)
+
+    # 4. produits de saison
+    month_start = today().replace(day=1).isoformat()
+    season = SEASON.get(today().month, [])
+    start = (today().isocalendar()[1] * 3) % max(1, len(season))
+    shown = 0
+    for name in season[start:] + season[:start]:
+        if shown >= 5:
+            break
+        if match_in_stock(d, name):
+            continue
+        before = len(sugg)
+        add_named("season", name, "de saison", month_start)
+        shown += len(sugg) > before
     return out, sugg
+
+
+# Produits de saison (France), mois par mois : fruits, légumes et produits du moment
+SEASON = {
+    1: ["Clémentines", "Oranges", "Kiwis", "Pommes", "Poires", "Endives", "Poireaux", "Mâche", "Choux de Bruxelles", "Galette des rois", "Céleri", "Panais"],
+    2: ["Oranges", "Pamplemousses", "Kiwis", "Pommes", "Endives", "Poireaux", "Carottes", "Chou-fleur", "Mâche", "Crêpes (farine, œufs, lait)", "Navets"],
+    3: ["Kiwis", "Pommes", "Poires", "Poireaux", "Épinards", "Radis", "Chou-fleur", "Endives", "Carottes", "Asperges (début)"],
+    4: ["Asperges", "Radis", "Épinards", "Petits pois", "Fraises (début)", "Rhubarbe", "Artichauts", "Chocolats de Pâques", "Agneau"],
+    5: ["Fraises", "Asperges", "Radis", "Petits pois", "Artichauts", "Cerises (fin mai)", "Rhubarbe", "Courgettes", "Salade"],
+    6: ["Fraises", "Cerises", "Abricots", "Melon", "Courgettes", "Tomates", "Concombre", "Haricots verts", "Salade", "Merguez et saucisses à griller"],
+    7: ["Melon", "Pastèque", "Pêches", "Nectarines", "Abricots", "Tomates", "Courgettes", "Aubergines", "Poivrons", "Maïs", "Glaces"],
+    8: ["Melon", "Pastèque", "Pêches", "Prunes", "Mûres", "Tomates", "Aubergines", "Poivrons", "Haricots verts", "Maïs", "Glaces"],
+    9: ["Raisin", "Prunes", "Figues", "Pommes", "Poires", "Tomates", "Courgettes", "Champignons", "Haricots verts", "Fournitures de rentrée"],
+    10: ["Pommes", "Poires", "Raisin", "Coings", "Châtaignes", "Courge butternut", "Potiron", "Champignons", "Poireaux", "Céleri"],
+    11: ["Clémentines", "Kiwis", "Pommes", "Poires", "Châtaignes", "Potiron", "Courge butternut", "Choux de Bruxelles", "Mâche", "Poireaux", "Endives"],
+    12: ["Clémentines", "Oranges", "Kiwis", "Litchis", "Châtaignes", "Huîtres", "Foie gras", "Saumon fumé", "Chocolats", "Bûche de Noël", "Mâche", "Endives", "Potiron"],
+}
 
 
 def claude_text(d):
@@ -1350,6 +1448,30 @@ def fill_images(limit=8):
         time.sleep(1)
 
 
+_promo_t = [0]
+
+
+def pull_promos():
+    """Claude écrit « 🏷️ produit : promo – prix » dans la liste HA « Retour Claude » : on les range dans les suggestions."""
+    if not ha_ok():
+        return
+    r = ha("POST", "/api/services/todo/get_items?return_response", {"entity_id": REPORT_ENT, "status": "needs_action"})
+    resp = (r or {}).get("service_response", r) or {}
+    lines = [i for i in (resp.get(REPORT_ENT) or {}).get("items", []) if i.get("summary", "").startswith("🏷")]
+    if not lines:
+        return
+    promos = []
+    for i in lines:
+        t = re.sub(r"^🏷\ufe0f?\s*", "", i["summary"])
+        name, _, promo = t.partition(":")
+        promos.append({"name": name.strip(), "promo": ("promo : " + promo.strip()) if promo else "en promo", "ts": now().isoformat(timespec="seconds")})
+    with LOCK:
+        d = load_db()
+        d["promos"] = promos
+        save_db(d)
+    ha("POST", "/api/services/todo/remove_item", {"entity_id": REPORT_ENT, "item": [i["uid"] for i in lines]})
+
+
 def scheduler():
     last_expiry, last_check, door_open_since, door_warned, last_alexa, last_sensors = None, None, None, False, 0, 0
     while True:
@@ -1366,6 +1488,13 @@ def scheduler():
                     sync_alexa()
                 except Exception as e:
                     log("Alexa :", e)
+            # 1 bis) promos relevées par Claude (toutes les 10 min)
+            if time.time() - _promo_t[0] > 600:
+                _promo_t[0] = time.time()
+                try:
+                    pull_promos()
+                except Exception as e:
+                    log("promos :", e)
             # 2) produits qui périment : chaque jour à 9 h
             if n.hour >= 9 and last_expiry != iso(today()):
                 last_expiry = iso(today())
@@ -1449,7 +1578,7 @@ def claude_report(method, path, body):
             return {"items": [], "error": str(e)}
         resp = (r or {}).get("service_response", r) or {}
         items = [{"uid": i.get("uid"), "text": i.get("summary", "")} for i in (resp.get(REPORT_ENT) or {}).get("items", [])
-                 if not i.get("summary", "").startswith("TEST")]
+                 if not i.get("summary", "").startswith(("TEST", "🏷"))]
         return {"items": items}
     if path == "/api/claude/report/clear":
         uids = body.get("uids") or [i["uid"] for i in claude_report("GET", "", {})["items"]]
@@ -1706,7 +1835,7 @@ def api(method, path, q, body):
             save_db(d)
             return {"ok": True, "marked": n}
         elif path == "/api/suggest/dismiss":
-            d.setdefault("dismissed", {})[body["product_id"]] = now().isoformat(timespec="seconds")
+            d.setdefault("dismissed", {})[body.get("key") or body["product_id"]] = now().isoformat(timespec="seconds")
             save_db(d)
             return {"ok": True}
         elif path == "/api/order/create":
