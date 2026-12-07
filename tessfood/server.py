@@ -171,16 +171,20 @@ def ha_ok():
 
 
 def notify(title, message, tag="tessfood", url="/tessfood"):
-    svc = load_db()["settings"].get("notify_service", "").strip()
-    if not svc or not ha_ok():
+    raw = load_db()["settings"].get("notify_service", "")
+    # plusieurs téléphones possibles, séparés par des virgules (ex. Thomas et Alexia)
+    services = [s.strip().removeprefix("notify.") for s in raw.replace(";", ",").split(",") if s.strip()]
+    if not services or not ha_ok():
         return False
-    try:
-        ha("POST", f"/api/services/notify/{svc}",
-           {"title": title, "message": message, "data": {"tag": tag, "url": url, "clickAction": url}})
-        return True
-    except Exception as e:
-        log("notification :", e)
-        return False
+    sent = False
+    for svc in services:
+        try:
+            ha("POST", f"/api/services/notify/{svc}",
+               {"title": title, "message": message, "data": {"tag": tag, "url": url, "clickAction": url}})
+            sent = True
+        except Exception as e:
+            log(f"notification ({svc}) :", e)
+    return sent
 
 
 def fire_event(data):
